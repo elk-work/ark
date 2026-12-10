@@ -230,6 +230,16 @@ func TestEndToEnd(t *testing.T) {
 	if status.PendingMutations == 0 {
 		t.Error("expected pending mutations recorded for future sync")
 	}
+
+	// Hyphenated input reaches FTS5 as a phrase through the CLI too.
+	const title = "Compare sign-in providers and write the recommendation"
+	ark(t, dir, "task", "create", "-t", title)
+	for _, query := range []string{"sign-in", "sign-in providers", "sign in"} {
+		arkJSON(t, dir, &hits, "search", query)
+		if len(hits) != 1 || hits[0]["title"] != title {
+			t.Errorf("search %q: hits = %+v, want %q", query, hits, title)
+		}
+	}
 }
 
 func TestGHCompatibility(t *testing.T) {
