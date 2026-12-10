@@ -192,7 +192,7 @@ func (s *Store) Search(ctx context.Context, query string, limit int) ([]SearchRe
 	}
 	rows, err := s.DB.QueryContext(ctx, `
 		SELECT record_type, record_id, title, snippet(fts, 3, '', '', '…', 12)
-		FROM fts WHERE fts MATCH ? ORDER BY rank LIMIT ?`, query, limit)
+		FROM fts WHERE fts MATCH ? ORDER BY rank LIMIT ?`, quoteHyphenatedTerms(query), limit)
 	if err != nil {
 		return nil, records.Validationf("search failed (FTS5 syntax): %v", err)
 	}
