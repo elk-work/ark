@@ -1028,6 +1028,27 @@ Response:
 
 The client applies pulled records inside one SQLite transaction.
 
+### Overlapping pulls
+
+Several processes can sync one checkout at once, so a response can reach the
+database after a later one has been applied. **A response whose
+`server_revision` is below the cursor brings nothing**: its records and
+tombstones are dropped, in the transaction that would have applied them. It is
+an older snapshot of the service than the one already here, so it could only
+put back what that one replaced, and the cursor is past all of it, so no later
+pull would correct it.
+
+The comparison is with the cursor, not with the revision on each record. A
+record that was created and deleted between two pulls has no row to compare
+with, and a repair (§9.3) has to apply a history whose revisions start again
+below the ones on the rows. It rewinds the cursor first, which is what lets
+that history in.
+
+A response at or above the cursor applies as before, including over a change
+this checkout has made since and not yet pulled back. That one corrects
+itself: the change is in the queue, or above the cursor, and comes with the
+next sync.
+
 ### Referential integrity
 
 This is the client half of the policy in §9.1, and the two are opposite by

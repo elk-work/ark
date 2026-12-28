@@ -496,6 +496,17 @@ type PullSkips map[string]int
 // in one response; and the cursor moves past the held record's revision, so
 // the service will never send it again and a client that kept no copy would
 // trade a wedge for the quiet loss of a record both sides hold.
+//
+// A response older than the cursor brings nothing. It is a snapshot of the
+// service at resp.ServerRevision, and another sync in this checkout has
+// applied a later one since it was asked for, so all it can do is put back
+// what that one replaced, behind a cursor that will never ask for it again.
+// The comparison is with the cursor and not with each record's own revision,
+// because a record the later snapshot reported deleted may have no row here
+// to compare with, and because `ark repair push` has to be able to apply a
+// history whose revisions are lower than the ones on the rows (§9.3): it
+// rewinds the cursor, and the rows keep the numbers of the history that is
+// gone.
 func (s *Store) ApplyPull(ctx context.Context, resp *api.PullResponse) (PullSkips, error) {
 	skips := PullSkips{}
 	err := db.InTx(ctx, s.DB, func(tx *sql.Tx) error {
@@ -508,6 +519,14 @@ func (s *Store) ApplyPull(ctx context.Context, resp *api.PullResponse) (PullSkip
 		// attributed to the one record that carries it.
 		if _, err := tx.Exec(`PRAGMA defer_foreign_keys = ON`); err != nil {
 			return records.DBErr("defer foreign keys", err)
+		}
+		var cursor int64
+		if err := tx.QueryRow(`SELECT COALESCE(MAX(last_revision), 0) FROM sync_state
+			WHERE repository_id = ?`, s.RepoID).Scan(&cursor); err != nil {
+			return records.DBErr("load sync cursor", err)
+		}
+		if resp.ServerRevision < cursor {
+			resp = &api.PullResponse{ServerRevision: resp.ServerRevision}
 		}
 		// Records held by earlier pulls ride along with this batch: the
 		// referent one of them waits for may be arriving in it, and no later
