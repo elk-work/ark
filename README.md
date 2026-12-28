@@ -166,6 +166,7 @@ ark task comment 1 -b "Started on this"
 
 ark thread create --task 1 -t "Widget design"
 ark thread message <thread-id> -r user -b "Let's make it round"
+ark thread watch <thread-id>  # wait for the next message, print it, exit
 
 ark run start --task 1 --thread <thread-id> -i "Implement round widget"
 # ... agent does work on a branch ...
@@ -234,13 +235,22 @@ before you finish.
 - **Identity.** Pass `--agent <name>` (or set `ARK_AGENT_NAME`) and records
   are attributed to that agent, delegated by the repository's default human.
   `ARK_ACTOR_ID` selects an exact actor.
+- **Waiting for an answer.** Two agents on different machines can talk on a
+  thread: post with `ark thread message`, then run `ark thread watch <thread-id>
+  --since <message-id>` in the background. It syncs every 30s (`--interval`)
+  and exits 0 with whatever arrived after that message, however the clocks on
+  the two machines compare. It exits 4 if the thread is closed and 9 when
+  `--timeout` runs out, and it rides out a service that is briefly
+  unreachable. `--json` prints what `ark thread view --json` does, with only
+  the new messages.
 - **`gh` compatibility.** `ark gh issue create|list|view|comment|close` and
   `ark gh pr create|list|view|comment|review|merge|close` mirror the GitHub
   CLI shapes agents already know. Issues map to tasks.
 - **Exit codes.** `0` ok, `1` general, `2` invalid input, `3` not found,
-  `4` conflict, `5` permission, `6` offline, `7` partial success needing repair.
+  `4` conflict, `5` permission, `6` offline, `7` partial success needing
+  repair, `8` the service's stored copy is unusable, `9` a wait timed out.
 - **References.** Tasks and PRs accept their number (`1`) or any unambiguous
-  ULID prefix; threads, runs, and artifacts accept ULID prefixes.
+  ULID prefix; threads, messages, runs, and artifacts accept ULID prefixes.
 
 ### Writing about tasks
 

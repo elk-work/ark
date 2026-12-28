@@ -5,11 +5,13 @@ import (
 	"context"
 	"database/sql"
 	"embed"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
 
-	_ "modernc.org/sqlite"
+	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 
 	"github.com/elk-work/ark/internal/records"
 	"github.com/elk-work/ark/migrations"
@@ -17,8 +19,15 @@ import (
 
 // Open opens (creating if needed) the Ark database at path and applies
 // pending migrations.
+//
+// Transactions take SQLite's write lock when they begin (`_txlock`), because
+// most of Ark's read before they write. A deferred transaction that has read
+// cannot wait for the lock afterwards: if another process has written since,
+// SQLite fails it on the spot whatever busy_timeout says, and `ark task
+// create` reports "database is locked" because a sync happened to be applying
+// a pull. Taking the lock up front is what makes the timeout cover it.
 func Open(path string) (*sql.DB, error) {
-	dsn := fmt.Sprintf("file:%s?_pragma=foreign_keys(ON)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)", path)
+	dsn := fmt.Sprintf("file:%s?_pragma=foreign_keys(ON)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)&_txlock=immediate", path)
 	d, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, records.DBErr("open database", err)
@@ -90,6 +99,18 @@ func Migrate(d *sql.DB) error {
 		}
 	}
 	return nil
+}
+
+// IsBusy reports whether err is SQLite giving up on a lock another process
+// holds, which is a condition of the moment and not of the database.
+func IsBusy(err error) bool {
+	var e *sqlite.Error
+	if !errors.As(err, &e) {
+		return false
+	}
+	// The low byte is the primary code; the rest says which kind of busy.
+	code := e.Code() & 0xff
+	return code == sqlite3.SQLITE_BUSY || code == sqlite3.SQLITE_LOCKED
 }
 
 func migrationNames(fsys embed.FS) ([]string, error) {

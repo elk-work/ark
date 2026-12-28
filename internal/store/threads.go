@@ -191,10 +191,27 @@ func (s *Store) AddMessage(ctx context.Context, threadRef, role, body, metadataJ
 
 // ListMessages returns a thread's messages in order.
 func (s *Store) ListMessages(ctx context.Context, threadID string) ([]*Message, error) {
+	return s.listMessages(ctx, threadID, "id")
+}
+
+// MessagesByArrival returns a thread's messages in the order this replica
+// came to hold them, which is the order that can answer "what is new here".
+//
+// The id cannot. It is a ULID minted by the writer's own clock, so a reply
+// from a machine whose clock runs behind, or one written offline and synced
+// late, sorts before messages that were read long ago. rowid can: SQLite
+// numbers each insert one above the largest it holds, writers take turns, a
+// pull that meets a message again updates the row in place, and nothing
+// deletes one (a deletion only stamps deleted_at).
+func (s *Store) MessagesByArrival(ctx context.Context, threadID string) ([]*Message, error) {
+	return s.listMessages(ctx, threadID, "rowid")
+}
+
+func (s *Store) listMessages(ctx context.Context, threadID, order string) ([]*Message, error) {
 	rows, err := s.DB.QueryContext(ctx, `SELECT id, thread_id, role, body, metadata_json,
 		created_at, created_by, created_by_type, COALESCE(supersedes_id, '')
 		FROM thread_messages WHERE thread_id = ? AND deleted_at IS NULL
-		ORDER BY id`, threadID)
+		ORDER BY `+order, threadID)
 	if err != nil {
 		return nil, records.DBErr("list messages", err)
 	}

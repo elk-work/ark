@@ -3,6 +3,7 @@ package cli
 import (
 	"github.com/spf13/cobra"
 
+	"github.com/elk-work/ark/internal/app"
 	"github.com/elk-work/ark/internal/records"
 	"github.com/elk-work/ark/internal/store"
 )
@@ -17,6 +18,7 @@ func newThreadCmd(g *globals) *cobra.Command {
 		newThreadListCmd(g),
 		newThreadViewCmd(g),
 		newThreadMessageCmd(g),
+		newThreadWatchCmd(g),
 		newThreadCloseCmd(g),
 	)
 	return cmd
@@ -137,26 +139,29 @@ func newThreadViewCmd(g *globals) *cobra.Command {
 			if msgs == nil {
 				msgs = []*store.Message{}
 			}
-			names, err := store.ActorNames(ctx, a.DB)
-			if err != nil {
-				return err
-			}
-			d := threadDetail{Thread: th, Messages: msgs}
-			p := g.printer(cmd)
-			return p.Result(d, func() {
-				p.Line("thread %s  [%s]", th.ID, th.Status)
-				p.Line("title  %s", th.Title)
-				if th.TaskID != "" {
-					p.Line("task   %s", th.TaskID)
-				}
-				for _, m := range msgs {
-					p.Line("\n[%s] %s (%s) at %s", m.Role, actorName(names, m.CreatedBy),
-						m.CreatedByType, records.FormatTime(m.CreatedAt))
-					p.Line("%s", m.Body)
-				}
-			})
+			return printThread(cmd, g, a, threadDetail{Thread: th, Messages: msgs})
 		},
 	}
+}
+
+func printThread(cmd *cobra.Command, g *globals, a *app.Context, d threadDetail) error {
+	names, err := store.ActorNames(cmd.Context(), a.DB)
+	if err != nil {
+		return err
+	}
+	p := g.printer(cmd)
+	return p.Result(d, func() {
+		p.Line("thread %s  [%s]", d.ID, d.Status)
+		p.Line("title  %s", d.Title)
+		if d.TaskID != "" {
+			p.Line("task   %s", d.TaskID)
+		}
+		for _, m := range d.Messages {
+			p.Line("\n[%s] %s (%s) at %s", m.Role, actorName(names, m.CreatedBy),
+				m.CreatedByType, records.FormatTime(m.CreatedAt))
+			p.Line("%s", m.Body)
+		}
+	})
 }
 
 func newThreadMessageCmd(g *globals) *cobra.Command {
