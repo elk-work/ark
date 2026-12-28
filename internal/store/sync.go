@@ -112,6 +112,21 @@ func (s *Store) RejectMutation(ctx context.Context, m api.Mutation, errMsg strin
 	})
 }
 
+// Diverged reports whether the service has refused a change to a record, in
+// any sync, and has not agreed with this checkout about it since.
+func (s *Store) Diverged(ctx context.Context, rt records.RecordType, id string) (bool, error) {
+	table, ok := tableForType(string(rt))
+	if !ok {
+		return false, records.Validationf("no local table for record type %q", rt)
+	}
+	var state string
+	if err := s.DB.QueryRowContext(ctx, fmt.Sprintf(
+		`SELECT sync_state FROM %s WHERE id = ?`, table), id).Scan(&state); err != nil {
+		return false, records.DBErr("read sync state", err)
+	}
+	return state == SyncStateDiverged, nil
+}
+
 // UnresolvedRejections counts mutations the server refused whose effect it
 // still does not hold. This is the honest answer to "am I in sync" that
 // pending_mutations alone cannot give: a rejected mutation leaves the queue,

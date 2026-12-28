@@ -1541,7 +1541,7 @@ other ending is an exit code (§22) and a line on stderr:
 | 0 | there are new messages. `status` is `closed` if the thread has been closed as well |
 | 4 | the thread is closed and nothing new is on it, whether it closed during the watch or before |
 | 9 | `--timeout` ran out |
-| 7 | the service refused this thread or a message on it, so nobody else can answer; or it has lost this repository's history (§9.2), so a reply could not reach here |
+| 7 | the service refused this thread or the `--since` message, in this sync or an earlier one, or a message the watch itself sent, so nobody else can answer; or it has lost this repository's history (§9.2), so a reply could not reach here |
 | 2, 3, 5, 6, 8 | what they mean for `ark sync`: here 6 is only ever "no remote configured" |
 
 Being offline, a 5xx and a lost write race are waited out, with one line on
@@ -1550,6 +1550,14 @@ this checkout does not hold is an exit 3 only once a sync has succeeded,
 because until then it may simply not have been pulled. A refusal or a conflict
 about any other record is reported on stderr and the watch goes on: its sync
 has emptied the queue the next `ark sync` would have reported from.
+
+A message written elsewhere before its writer heard of the close still
+arrives, with a later sync, so exit 4 says what is on the thread and not that
+nothing will follow. The same `--since` finds it.
+
+The text form, here and in `ark thread view`, spells out control characters
+other than newline and tab (`\x1b`), because a message is another machine's
+text and a terminal would obey it. `--json` carries messages unchanged.
 
 ---
 

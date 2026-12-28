@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -167,7 +168,9 @@ func (w *threadWatch) poll() (done bool, err error) {
 		if err := w.tolerate(err); err != nil {
 			return false, err
 		}
-		res = &arksync.Result{}
+		if res == nil {
+			res = &arksync.Result{}
+		}
 	} else {
 		w.synced, w.failing = true, false
 	}
@@ -194,11 +197,15 @@ func (w *threadWatch) poll() (done bool, err error) {
 		return false, nil // the service may hold it; nobody has been able to ask
 	case err != nil:
 		return false, err
-	case refused(res, th, held):
+	}
+	if refused, err := w.refused(ctx, a.Store, res, th, held); err != nil {
+		return false, err
+	} else if refused {
 		return false, records.Partialf(
 			"the service refused a change to thread %s, so nobody else can see it to answer; see `ark status`", th.ID)
-	case th.Status == "closed":
-		return false, records.Conflictf("thread %s is closed, so no more messages are coming", th.ID)
+	}
+	if th.Status == "closed" {
+		return false, records.Conflictf("thread %s is closed and has no new messages", th.ID)
 	}
 	return false, nil
 }
@@ -243,24 +250,27 @@ func (w *threadWatch) unreported(held []*store.Message) ([]*store.Message, error
 	return held[at+1:], nil
 }
 
-// refused reports whether the service turned down this thread or a message on
-// it. Any other refusal is somebody's to repair, but it is not a reason to
-// stop listening.
-func refused(res *arksync.Result, th *store.Thread, held []*store.Message) bool {
+// refused reports whether the service turned down what this watch is waiting
+// for an answer to: a message this poll sent, or the thread or the --since
+// message in any sync before it, which may have been somebody else's `ark
+// sync`. An older refusal of another message is not a reason to stop
+// listening, and neither is one about any other record.
+func (w *threadWatch) refused(ctx context.Context, s *store.Store, res *arksync.Result,
+	th *store.Thread, held []*store.Message) (bool, error) {
 	for _, issue := range res.Issues {
-		if issue.Status != "rejected" {
-			continue
-		}
-		if issue.RecordID == th.ID {
-			return true
-		}
-		for _, m := range held {
-			if issue.RecordID == m.ID {
-				return true
-			}
+		if issue.Status == "rejected" && slices.ContainsFunc(held, func(m *store.Message) bool {
+			return m.ID == issue.RecordID
+		}) {
+			return true, nil
 		}
 	}
-	return false
+	if diverged, err := s.Diverged(ctx, records.TypeThread, th.ID); diverged || err != nil {
+		return diverged, err
+	}
+	if w.since == "" {
+		return false, nil
+	}
+	return s.Diverged(ctx, records.TypeMessage, w.since)
 }
 
 // tolerate swallows a failure that waiting may fix, saying so the first time

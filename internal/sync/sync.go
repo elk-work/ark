@@ -83,6 +83,10 @@ func Run(ctx context.Context, a *app.Context) (*Result, error) {
 //
 // The caller passes the client so that a wait of hours resolves its
 // credential once, not by asking the OS keyring again on every tick.
+//
+// An error can come with a result. A push that went through before the pull
+// failed has had its verdicts recorded and its mutations taken off the queue,
+// so no later poll will report them.
 func Poll(ctx context.Context, a *app.Context, client *cloud.Client) (*Result, error) {
 	pending, err := a.Store.PendingMutations(ctx)
 	if err != nil {
@@ -142,13 +146,13 @@ func run(ctx context.Context, a *app.Context, client *cloud.Client) (*Result, er
 	}
 
 	if err := Push(ctx, a, client, res); err != nil {
-		return nil, err
+		return res, err
 	}
 	if err := uploadArtifacts(ctx, a, client, res, false); err != nil {
-		return nil, err
+		return res, err
 	}
 	if err := Pull(ctx, a, client, res); err != nil {
-		return nil, err
+		return res, err
 	}
 	return res, nil
 }

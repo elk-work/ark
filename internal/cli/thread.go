@@ -1,6 +1,10 @@
 package cli
 
 import (
+	"fmt"
+	"strings"
+	"unicode"
+
 	"github.com/spf13/cobra"
 
 	"github.com/elk-work/ark/internal/app"
@@ -144,6 +148,8 @@ func newThreadViewCmd(g *globals) *cobra.Command {
 	}
 }
 
+// printThread writes a thread for a person to read, or as JSON. Its text was
+// written on other machines, so none of it reaches the terminal raw.
 func printThread(cmd *cobra.Command, g *globals, a *app.Context, d threadDetail) error {
 	names, err := store.ActorNames(cmd.Context(), a.DB)
 	if err != nil {
@@ -152,16 +158,31 @@ func printThread(cmd *cobra.Command, g *globals, a *app.Context, d threadDetail)
 	p := g.printer(cmd)
 	return p.Result(d, func() {
 		p.Line("thread %s  [%s]", d.ID, d.Status)
-		p.Line("title  %s", d.Title)
+		p.Line("title  %s", printable(d.Title))
 		if d.TaskID != "" {
 			p.Line("task   %s", d.TaskID)
 		}
 		for _, m := range d.Messages {
-			p.Line("\n[%s] %s (%s) at %s", m.Role, actorName(names, m.CreatedBy),
+			p.Line("\n[%s] %s (%s) at %s", m.Role, printable(actorName(names, m.CreatedBy)),
 				m.CreatedByType, records.FormatTime(m.CreatedAt))
-			p.Line("%s", m.Body)
+			p.Line("%s", printable(m.Body))
 		}
 	})
+}
+
+// printable spells out the control characters in s, other than newline and
+// tab, so that an escape sequence shows as text instead of acting on the
+// terminal. A Windows line ending is a newline.
+func printable(s string) string {
+	var b strings.Builder
+	for _, r := range strings.ReplaceAll(s, "\r\n", "\n") {
+		if unicode.IsControl(r) && r != '\n' && r != '\t' {
+			fmt.Fprintf(&b, `\x%02x`, r)
+		} else {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
 }
 
 func newThreadMessageCmd(g *globals) *cobra.Command {

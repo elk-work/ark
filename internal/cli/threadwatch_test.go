@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode"
 
 	"github.com/elk-work/ark/internal/db"
 	"github.com/elk-work/ark/internal/records"
@@ -29,6 +30,7 @@ import (
 type watchedService struct {
 	url           string
 	down          atomic.Bool
+	pullFails     atomic.Bool // the next pull, once
 	registrations atomic.Int64
 }
 
@@ -44,6 +46,10 @@ func startWatchedService(t *testing.T) *watchedService {
 		}
 		if r.URL.Path == "/v1/repositories" {
 			svc.registrations.Add(1)
+		}
+		if r.URL.Path == "/v1/sync/pull" && svc.pullFails.CompareAndSwap(true, false) {
+			http.Error(w, "having a moment", http.StatusServiceUnavailable)
+			return
 		}
 		h.ServeHTTP(w, r)
 	}))
@@ -340,8 +346,8 @@ func TestThreadWatchFindsAThreadItHasNotPulled(t *testing.T) {
 	}
 }
 
-// TestThreadWatchEndsWhenTheThreadCloses: nothing more can be added to a
-// closed thread, so waiting on is waiting forever.
+// TestThreadWatchEndsWhenTheThreadCloses: nobody can add to a closed thread,
+// so there is nothing left to wait for.
 func TestThreadWatchEndsWhenTheThreadCloses(t *testing.T) {
 	_, a, b, thread := watchedThread(t)
 
@@ -373,6 +379,25 @@ func TestThreadWatchEndsWhenTheThreadCloses(t *testing.T) {
 	whileWaiting(t, func() { ark(t, b, "thread", "close", th.ID); ark(t, b, "sync") })
 	out, _, err = watch(t, a, th.ID)
 	wantExit(t, out, err, 4)
+
+	// Except what was written before its writer heard of the close. That still
+	// arrives, and the same --since still finds it, so the watch must not have
+	// said that nothing would.
+	arkJSON(t, a, &th, "thread", "create", "-t", "Closed early")
+	question := post(t, a, th.ID, "question")
+	ark(t, a, "sync")
+	ark(t, b, "sync")
+	post(t, b, th.ID, "written before the close")
+	ark(t, a, "thread", "close", th.ID)
+	whileWaiting(t)
+	out, _, err = watch(t, a, th.ID, "--since", question)
+	wantExit(t, out, err, 4)
+	if strings.Contains(err.Error(), "no more messages") {
+		t.Errorf("the watch promises what it cannot know: %v", err)
+	}
+	ark(t, b, "sync")
+	out, _, err = watch(t, a, th.ID, "--since", question)
+	wantMessages(t, out, err, "written before the close")
 }
 
 // TestThreadWatchTimeout: the last wait is cut to what is left, and the
@@ -430,40 +455,119 @@ func TestThreadWatchFailsAtOnceWhenWaitingCannotHelp(t *testing.T) {
 	}
 }
 
-// TestThreadWatchAndRefusedChanges: a watch's sync sends whatever is queued,
-// so it can be the one that hears the service refuse something. That is
-// reported and waited through, unless what was refused is on this thread.
-func TestThreadWatchAndRefusedChanges(t *testing.T) {
+// spoil makes the service refuse a queued change to a record.
+func spoil(t *testing.T, dir, recordID string) {
+	t.Helper()
+	d, err := db.Open(filepath.Join(dir, ".ark", "ark.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	if _, err := d.Exec(`UPDATE mutations SET payload_json = '[]' WHERE record_id = ?`, recordID); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestThreadWatchReportsOtherRefusals: a watch's sync sends whatever is
+// queued, so it can be the one that hears the service refuse something. That
+// is said once and waited through, also when the rest of that sync failed.
+func TestThreadWatchReportsOtherRefusals(t *testing.T) {
+	for _, pullFails := range []bool{false, true} {
+		svc, a, b, thread := watchedThread(t)
+		var task store.Task
+		arkJSON(t, a, &task, "task", "create", "-t", "Unrelated")
+		spoil(t, a, task.ID)
+		svc.pullFails.Store(pullFails)
+		whileWaiting(t, func() { post(t, b, thread, "answer"); ark(t, b, "sync") })
+		out, stderr, err := watch(t, a, thread)
+		wantMessages(t, out, err, "answer")
+		if n := strings.Count(stderr, "rejected: task"); n != 1 {
+			t.Errorf("pull fails %v: the refusal was reported %d times, want 1:\n%s", pullFails, n, stderr)
+		}
+	}
+}
+
+// TestThreadWatchDoesNotWaitOnARefusedQuestion: nobody else will ever see the
+// question, so no answer can come, whoever heard the service say so.
+func TestThreadWatchDoesNotWaitOnARefusedQuestion(t *testing.T) {
+	cases := []struct {
+		name  string
+		since bool
+		first func(svc *watchedService, a string)
+	}{
+		{"heard by the watch", true, func(*watchedService, string) {}},
+		{"heard by the watch, without --since", false, func(*watchedService, string) {}},
+		{"heard by a sync whose pull then failed", true, func(svc *watchedService, _ string) { svc.pullFails.Store(true) }},
+		{"heard by an earlier sync", true, func(_ *watchedService, a string) {
+			if _, err := arkErr(t, a, "sync"); records.ExitCode(err) != 7 {
+				t.Fatalf("precondition: ark sync exit %d (%v), want 7", records.ExitCode(err), err)
+			}
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, a, _, thread := watchedThread(t)
+			question := post(t, a, thread, "question")
+			spoil(t, a, question)
+			tc.first(svc, a)
+			args := []string{thread, "--timeout", "5m"}
+			if tc.since {
+				args = append(args, "--since", question)
+			}
+			slept := whileWaiting(t)
+			out, _, err := watch(t, a, args...)
+			wantExit(t, out, err, 7)
+			if len(*slept) != 0 {
+				t.Errorf("waited %v for an answer to a question nobody received", *slept)
+			}
+		})
+	}
+
+	// An old refusal on the thread is not this question's.
 	_, a, b, thread := watchedThread(t)
-	spoil := func(recordID string) {
-		t.Helper()
-		d, err := db.Open(filepath.Join(a, ".ark", "ark.db"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer d.Close()
-		if _, err := d.Exec(`UPDATE mutations SET payload_json = '[]' WHERE record_id = ?`, recordID); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	var task store.Task
-	arkJSON(t, a, &task, "task", "create", "-t", "Unrelated")
-	spoil(task.ID)
-	whileWaiting(t, func() { post(t, b, thread, "answer"); ark(t, b, "sync") })
-	out, stderr, err := watch(t, a, thread)
+	spoil(t, a, post(t, a, thread, "refused long ago"))
+	arkErr(t, a, "sync")
+	question := post(t, a, thread, "asked again")
+	whileWaiting(t, func() { ark(t, b, "sync"); post(t, b, thread, "answer"); ark(t, b, "sync") })
+	out, _, err := watch(t, a, thread, "--since", question)
 	wantMessages(t, out, err, "answer")
-	if n := strings.Count(stderr, "rejected: task"); n != 1 {
-		t.Errorf("the refusal was reported %d times, want 1:\n%s", n, stderr)
-	}
+}
 
-	question := post(t, a, thread, "question")
-	spoil(question)
-	slept := whileWaiting(t)
-	out, _, err = watch(t, a, thread, "--since", question)
-	wantExit(t, out, err, 7)
-	if len(*slept) != 0 {
-		t.Errorf("waited %v for an answer to a question nobody received", *slept)
+// TestThreadTextCannotDriveTheTerminal: a message is another machine's text.
+// Printed raw, an escape sequence in it could retitle the window, clear the
+// screen or rewrite the lines above. --json has its own escaping and carries
+// the message as it was written.
+func TestThreadTextCannotDriveTheTerminal(t *testing.T) {
+	_, a, b, _ := watchedThread(t)
+	const hostile = "hi\x1b]0;owned\x07\x1b[2J\rover\u009b2J\x7f"
+	const body = hostile + "\r\n\tindented, 日本語\n"
+	var th store.Thread
+	arkJSON(t, b, &th, "thread", "create", "-t", "Title "+hostile)
+	ark(t, b, "--agent", "helper "+hostile, "thread", "message", th.ID, "-r", "agent", "-b", body)
+	ark(t, b, "sync")
+
+	whileWaiting(t)
+	for name, out := range map[string]string{
+		"watch": ark(t, a, "thread", "watch", th.ID),
+		"view":  ark(t, a, "thread", "view", th.ID),
+	} {
+		for _, r := range out {
+			if unicode.IsControl(r) && r != '\n' && r != '\t' {
+				t.Errorf("thread %s wrote control character %U:\n%q", name, r, out)
+				break
+			}
+		}
+		if want := "\n\tindented, 日本語\n"; !strings.Contains(out, want) {
+			t.Errorf("thread %s spoiled ordinary text; want %q in\n%q", name, want, out)
+		}
+		if !strings.Contains(out, `hi\x1b]0;owned\x07\x1b[2J\x0dover\x9b2J\x7f`) {
+			t.Errorf("thread %s does not show what was there:\n%q", name, out)
+		}
+	}
+	var d threadDetail
+	arkJSON(t, a, &d, "thread", "view", th.ID)
+	if d.Messages[0].Body != body {
+		t.Errorf("--json changed the message: %q", d.Messages[0].Body)
 	}
 }
 
