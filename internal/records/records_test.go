@@ -49,6 +49,7 @@ func TestExitCodes(t *testing.T) {
 		// 5xx that is permanent, kept off 6 because 6 is the code a retry loop
 		// keys on (elk-work/ark#65).
 		KindRemoteCorrupt: 8,
+		KindTimeout:       9,
 	}
 	for kind, want := range cases {
 		if got := kind.ExitCode(); got != want {

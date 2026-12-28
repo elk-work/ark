@@ -1494,6 +1494,7 @@ ark task comment
 ark thread create
 ark thread view
 ark thread message
+ark thread watch
 
 ark run start
 ark run finish
@@ -1526,6 +1527,62 @@ All commands should support machine-readable output:
 Default output should be stable and easy for agents to parse.
 
 Commands that create records should print the new record ID and human-readable number.
+
+### Waiting on a thread
+
+`ark thread watch <id>` blocks until this checkout holds a message on the
+thread that it did not hold when the watch began, prints what is new, and
+exits 0. It exists for two agents on different machines who answer each other
+on one thread: a harness runs it in the background and its exit is the wake-up.
+It is a loop around the sync of §9 and nothing more, with no record type,
+route or push channel of its own.
+
+- **New is decided by arrival here, never by message id.** An id is a ULID
+  minted by the writer's clock, so a reply from a machine whose clock runs
+  behind, or one written offline and synced late, sorts before messages
+  already read. Messages are printed in the order they arrived, which is why
+  the last one printed is the right value for the next `--since`.
+- **`--since <message-id>`** reports everything that arrived after that
+  message, including what arrived before the watch began. Without it, a reply
+  that another command in the same checkout has already pulled is not new, so
+  a caller waiting for an answer passes the id of its question. Everything on
+  a thread this checkout has never pulled is new.
+- **No message is skipped for who wrote it.** Two sessions of one person act
+  as the same actor, so "mine" is not something the record can say.
+- **`--interval`** is the time between polls, 30s by default and at least 5s.
+  A poll only pulls, unless this checkout has mutations waiting to be sent:
+  the registration a full sync opens with makes the service rewrite the
+  repository's stored database, which is not a thing to do on a timer. The
+  local database is closed between polls, so no lock is held while waiting.
+- **`--timeout`** bounds the wait; the default is none. The thread is looked
+  at once more when it runs out, and a poll under way is allowed to finish.
+
+With `--json` the output is the document `ark thread view --json` prints, with
+`messages` holding only the new ones. It is written only on exit 0; every
+other ending is an exit code (§22) and a line on stderr:
+
+| Exit | The wait ended because |
+|---|---|
+| 0 | there are new messages. `status` is `closed` if the thread has been closed as well |
+| 4 | the thread is closed and nothing new is on it, whether it closed during the watch or before |
+| 9 | `--timeout` ran out |
+| 7 | the service refused this thread or the `--since` message, in this sync or an earlier one, or a message the watch itself sent, so nobody else can answer; or it has lost this repository's history (§9.2), so a reply could not reach here |
+| 2, 3, 5, 6, 8 | what they mean for `ark sync`: here 6 is only ever "no remote configured" |
+
+Being offline, a 5xx and a lost write race are waited out, with one line on
+stderr for each outage and not for each poll. A thread or a `--since` message
+this checkout does not hold is an exit 3 only once a sync has succeeded,
+because until then it may simply not have been pulled. A refusal or a conflict
+about any other record is reported on stderr and the watch goes on: its sync
+has emptied the queue the next `ark sync` would have reported from.
+
+A message written elsewhere before its writer heard of the close still
+arrives, with a later sync, so exit 4 says what is on the thread and not that
+nothing will follow. The same `--since` finds it.
+
+The text form, here and in `ark thread view`, spells out control characters
+other than newline and tab (`\x1b`), because a message is another machine's
+text and a terminal would obey it. `--json` carries messages unchanged.
 
 ---
 
@@ -1741,6 +1798,12 @@ The transaction must include:
 1. record change
 2. mutation insertion
 3. related index updates
+
+The transaction takes SQLite's write lock when it begins, not at its first
+write. Several commands can share one `.ark/`, and some sync on their own
+(§13, "Waiting on a thread"); a transaction that reads first and locks later
+fails outright when another process has written in between, where one that asks
+for the lock up front waits its turn.
 
 Artifact file writes should use:
 
@@ -2392,6 +2455,7 @@ Git failure
 database failure
 partial success
 remote data corrupt
+timed out
 ```
 
 CLI exit codes:
@@ -2406,6 +2470,7 @@ CLI exit codes:
 6 offline or remote unavailable
 7 partial success requiring repair
 8 the service's stored copy of this repository is unusable
+9 a bounded wait ran out before what it waited for happened
 ```
 
 Exit code 7 is for a command that did what it was asked and left the
@@ -2437,6 +2502,12 @@ in the prose the command printed. The three states a sync can now report about
 the service are distinct — 6 could not reach it, 7 reached it and this
 checkout needs repair, 8 reached it and **it** needs repair — and only the
 last of them is somebody else's to fix.
+
+Exit code 9 is `ark thread watch --timeout` ending with nothing to report
+(§13). It is not 1, because nothing failed, and not 6, because it says nothing
+about whether the service can be reached. The caller's next move is to decide
+whether to go on waiting, and a program can only make that decision if the code
+tells it that this is the question.
 
 The client tells 8 from an ordinary 5xx by the **error code**, not the status:
 both are `500`, because both are the service failing to serve a valid request.

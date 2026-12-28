@@ -24,6 +24,10 @@ const (
 	// every later attempt until an operator restores the stored database, so a
 	// retry loop keyed on 6 would run forever (elk-work/ark#65).
 	KindRemoteCorrupt
+	// KindTimeout is a bounded wait that ran out before the thing it waited
+	// for happened. Nothing failed, so it is not KindOffline: the caller's
+	// next move is to decide whether to go on waiting.
+	KindTimeout
 )
 
 // ExitCode maps an error kind to the CLI exit code contract.
@@ -43,6 +47,8 @@ func (k Kind) ExitCode() int {
 		return 7
 	case KindRemoteCorrupt:
 		return 8
+	case KindTimeout:
+		return 9
 	default: // general, git, database
 		return 1
 	}
@@ -95,6 +101,10 @@ func Partialf(format string, args ...any) error {
 
 func RemoteCorruptf(format string, args ...any) error {
 	return &Error{Kind: KindRemoteCorrupt, Message: fmt.Sprintf(format, args...)}
+}
+
+func Timeoutf(format string, args ...any) error {
+	return &Error{Kind: KindTimeout, Message: fmt.Sprintf(format, args...)}
 }
 
 func GitErr(msg string, err error) error {

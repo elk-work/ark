@@ -6,6 +6,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/elk-work/ark/internal/records"
+	"github.com/elk-work/ark/internal/store"
 	arksync "github.com/elk-work/ark/internal/sync"
 )
 
@@ -98,9 +99,7 @@ func newSyncCmd(g *globals) *cobra.Command {
 			// that lost the repository explains any number of rejections, and
 			// the rejection is the smaller fact.
 			if hr := res.HistoryReset; hr != nil {
-				return records.Partialf(
-					"the sync service is at revision %d, below this checkout's %d — its history for this repository was reset or lost; see `ark status`",
-					hr.ServerRevision, hr.LocalRevision)
+				return historyResetError(hr)
 			}
 			if res.Rejected > 0 {
 				return records.Partialf(
@@ -110,6 +109,14 @@ func newSyncCmd(g *globals) *cobra.Command {
 			return nil
 		},
 	}
+}
+
+// historyResetError is what a command that found the service serving a
+// different history ends in (exit 7).
+func historyResetError(hr *store.HistoryReset) error {
+	return records.Partialf(
+		"the sync service is at revision %d, below this checkout's %d — its history for this repository was reset or lost; see `ark status`",
+		hr.ServerRevision, hr.LocalRevision)
 }
 
 // sortedKeys gives map output a stable order so repeated syncs read the same.

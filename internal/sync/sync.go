@@ -69,6 +69,47 @@ func Run(ctx context.Context, a *app.Context) (*Result, error) {
 	if err != nil {
 		return nil, err
 	}
+	return run(ctx, a, client)
+}
+
+// Poll is the synchronization a long wait repeats (`ark thread watch`): a
+// pull, and a full Run only when there is something to send.
+//
+// A Run opens with a registration, and the service answers every one by
+// writing the whole repository database back to storage (see registerRepo).
+// That is a fair price for a command somebody typed and a bad one for a loop:
+// each waiting agent would rewrite the database on every tick, under the same
+// compare-and-swap everybody else's pushes have to win. A pull only reads.
+//
+// The caller passes the client so that a wait of hours resolves its
+// credential once, not by asking the OS keyring again on every tick.
+//
+// An error can come with a result. A push that went through before the pull
+// failed has had its verdicts recorded and its mutations taken off the queue,
+// so no later poll will report them.
+func Poll(ctx context.Context, a *app.Context, client *cloud.Client) (*Result, error) {
+	pending, err := a.Store.PendingMutations(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if pending > 0 {
+		return run(ctx, a, client)
+	}
+	res := &Result{Issues: []Issue{}}
+	err = Pull(ctx, a, client, res)
+	var arkErr *records.Error
+	if errors.As(err, &arkErr) && arkErr.Kind == records.KindNotFound {
+		// The service holds no such repository. Whether it never did or has
+		// lost it is the question registration exists to answer.
+		return run(ctx, a, client)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return res, nil
+}
+
+func run(ctx context.Context, a *app.Context, client *cloud.Client) (*Result, error) {
 	res := &Result{Issues: []Issue{}}
 
 	// The cursor rides along so the service can tell a repository being
@@ -105,13 +146,13 @@ func Run(ctx context.Context, a *app.Context) (*Result, error) {
 	}
 
 	if err := Push(ctx, a, client, res); err != nil {
-		return nil, err
+		return res, err
 	}
 	if err := uploadArtifacts(ctx, a, client, res, false); err != nil {
-		return nil, err
+		return res, err
 	}
 	if err := Pull(ctx, a, client, res); err != nil {
-		return nil, err
+		return res, err
 	}
 	return res, nil
 }
