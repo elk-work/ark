@@ -163,6 +163,53 @@ func TestAnOvertakenPullDoesNotUndoTheNewerOne(t *testing.T) {
 		}
 	})
 
+	t.Run("thread closed since", func(t *testing.T) {
+		o := newOverlap(t)
+		th, err := o.other.Store.CreateThread(ctx, "", "Handover")
+		if err != nil {
+			t.Fatal(err)
+		}
+		mustRun(t, o.other)
+		o.during(t, func() {
+			if _, err := o.other.Store.CloseThread(ctx, th.ID); err != nil {
+				t.Fatal(err)
+			}
+			mustRun(t, o.other)
+			mustRun(t, o.quick)
+		})
+		mustRun(t, o.quick)
+		if got, err := o.slow.Store.ResolveThread(ctx, th.ID); err != nil || got.Status != "closed" {
+			t.Errorf("thread = %+v (%v), want it closed", got, err)
+		}
+	})
+
+	// The older answer can carry a record the newest one did not, because the
+	// newest was asked for from further on. Nothing is lost with it: the
+	// cursor only got further on by applying a pull that had that record.
+	t.Run("overtaken by two pulls", func(t *testing.T) {
+		o := newOverlap(t)
+		first := sharedTask(t, o)
+		var second string
+		o.during(t, func() {
+			mustRun(t, o.quick)
+			task, err := o.other.Store.CreateTask(ctx, "Only in the newest", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			second = task.ID
+			mustRun(t, o.other)
+			if res := mustRun(t, o.quick); res.PulledRecords != 1 {
+				t.Fatalf("precondition: the newest pull carried %d records, want 1", res.PulledRecords)
+			}
+		})
+		if got := taskStatus(t, o.slow, first); got != "in_progress" {
+			t.Errorf("the record only the older pulls carried: status = %q, want in_progress", got)
+		}
+		if got := taskStatus(t, o.slow, second); got != "open" {
+			t.Errorf("the record only the newest pull carried: status = %q, want open", got)
+		}
+	})
+
 	// The row carries the revision an edit is based on, so a row put back to
 	// an old one makes the next edit look like a conflict with the change it
 	// was made after, and the service keeps its own value (§10.4).
