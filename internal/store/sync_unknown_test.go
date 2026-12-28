@@ -61,7 +61,7 @@ func TestPullSkipsUnknownRecordTypesAndKeepsGoing(t *testing.T) {
 		ServerRevision: 4,
 	}
 
-	skips, err := s.ApplyPull(ctx, resp)
+	_, skips, err := s.ApplyPull(ctx, 0, resp)
 	if err != nil {
 		t.Fatalf("an unknown record type must not fail the pull: %v", err)
 	}
@@ -108,7 +108,7 @@ func TestPullReportsNoSkipsWhenEverythingIsUnderstood(t *testing.T) {
 	}
 	taskJSON, _ := json.Marshal(task)
 
-	skips, err := s.ApplyPull(ctx, &api.PullResponse{
+	_, skips, err := s.ApplyPull(ctx, 0, &api.PullResponse{
 		Records:        []api.Record{{RecordType: string(records.TypeTask), RecordID: task.ID, Data: taskJSON, ServerRevision: 1}},
 		ServerRevision: 1,
 	})
@@ -127,7 +127,7 @@ func TestPullStillFailsOnMalformedKnownRecords(t *testing.T) {
 	s, _ := newTestStore(t)
 	ctx := context.Background()
 
-	_, err := s.ApplyPull(ctx, &api.PullResponse{
+	_, _, err := s.ApplyPull(ctx, 0, &api.PullResponse{
 		Records: []api.Record{{
 			RecordType:     string(records.TypeTask),
 			RecordID:       records.NewID(),

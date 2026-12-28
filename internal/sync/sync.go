@@ -444,7 +444,7 @@ func pull(ctx context.Context, a *app.Context, client *cloud.Client, res *Result
 		res.HistoryReset = reset
 	}
 
-	skips, err := a.Store.ApplyPull(ctx, resp)
+	at, skips, err := a.Store.ApplyPull(ctx, after, resp)
 	if err != nil {
 		return nil, err
 	}
@@ -454,9 +454,16 @@ func pull(ctx context.Context, a *app.Context, client *cloud.Client, res *Result
 		}
 		res.SkippedRecords[recordType] += n
 	}
-	res.PulledRecords += len(resp.Records)
-	res.PulledTombstones += len(resp.Tombstones)
 	res.ServerRevision = resp.ServerRevision
+	if at == resp.ServerRevision {
+		res.PulledRecords += len(resp.Records)
+		res.PulledTombstones += len(resp.Tombstones)
+	} else if res.HistoryReset == nil {
+		// Another process moved the cursor while this pull was on its way, so
+		// none of it was applied. If that was a later pull, the service is
+		// known to be further on than this answer says.
+		res.ServerRevision = max(at, resp.ServerRevision)
+	}
 
 	held := make(map[string]int64, len(resp.Records)+len(resp.Tombstones))
 	for _, rec := range resp.Records {

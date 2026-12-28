@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"slices"
+	"sync"
 	"testing"
 
 	"github.com/elk-work/ark/internal/app"
@@ -18,51 +20,95 @@ import (
 
 // overlap is one checkout with two processes in it and a colleague's checkout
 // beside it, all on the real sync service. The service sits behind a proxy
-// that can answer a pull and keep the answer back, which is all an overlap
-// is: the service's reply to one sync arriving after a later sync is done.
+// that can keep a request waiting, which is all an overlap is: one process
+// finishing while another's request is on its way.
 type overlap struct {
-	url      string
-	slow     *app.Context // the process whose pull is kept back
-	quick    *app.Context // another process in the same checkout
-	other    *app.Context // another checkout
-	hold     chan struct{}
-	answered chan struct{}
+	gatedService
+	slow  *app.Context // the process whose pull is kept waiting
+	quick *app.Context // another process in the same checkout
+	other *app.Context // another checkout
+}
+
+type gatedService struct {
+	url   string
+	mu    sync.Mutex
+	gates []*gate
+}
+
+// gate stops the next request to a path, before the service has seen it or,
+// if answered is set, when the service has answered and the client has not
+// heard yet.
+type gate struct {
+	path     string
+	answered bool
+	reached  chan struct{}
 	release  chan struct{}
 }
 
-func newOverlap(t *testing.T) *overlap {
+func (g *gatedService) start(t *testing.T) {
 	t.Helper()
-	o := &overlap{hold: make(chan struct{}, 1), answered: make(chan struct{}), release: make(chan struct{})}
 	s := servertest.NewServer(t)
 	h := s.Handler()
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/v1/sync/pull" {
-			select {
-			case <-o.hold:
-				answer := httptest.NewRecorder()
-				h.ServeHTTP(answer, r)
-				o.answered <- struct{}{}
-				<-o.release
-				w.WriteHeader(answer.Code)
-				w.Write(answer.Body.Bytes())
-				return
-			default:
-			}
+		stop := g.take(r.URL.Path)
+		if stop == nil {
+			h.ServeHTTP(w, r)
+			return
 		}
-		h.ServeHTTP(w, r)
+		answer := httptest.NewRecorder()
+		if stop.answered {
+			h.ServeHTTP(answer, r)
+		}
+		close(stop.reached)
+		<-stop.release
+		if !stop.answered {
+			h.ServeHTTP(answer, r)
+		}
+		w.WriteHeader(answer.Code)
+		w.Write(answer.Body.Bytes())
 	}))
 	t.Cleanup(ts.Close)
 	s.Blobs.(*server.LocalBlobStore).BaseURL = ts.URL
 	t.Setenv("ARK_TOKEN", servertest.Token)
+	g.url = ts.URL
+}
 
-	o.url = ts.URL
-	o.slow = newClient(t, o.url, "")
-	quick, err := app.Open(context.Background(), o.slow.Root, app.Options{})
+func (g *gatedService) gate(path string, answered bool) *gate {
+	stop := &gate{path: path, answered: answered, reached: make(chan struct{}), release: make(chan struct{})}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.gates = append(g.gates, stop)
+	return stop
+}
+
+func (g *gatedService) take(path string) *gate {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	for i, stop := range g.gates {
+		if stop.path == path {
+			g.gates = slices.Delete(g.gates, i, i+1)
+			return stop
+		}
+	}
+	return nil
+}
+
+func secondProcess(t *testing.T, a *app.Context) *app.Context {
+	t.Helper()
+	b, err := app.Open(context.Background(), a.Root, app.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(quick.Close)
-	o.quick = quick
+	t.Cleanup(b.Close)
+	return b
+}
+
+func newOverlap(t *testing.T) *overlap {
+	t.Helper()
+	o := &overlap{}
+	o.start(t)
+	o.slow = newClient(t, o.url, "")
+	o.quick = secondProcess(t, o.slow)
 	mustRun(t, o.slow)
 	o.other = newClient(t, o.url, o.slow.Config.RepositoryID)
 	mustRun(t, o.other)
@@ -70,23 +116,27 @@ func newOverlap(t *testing.T) *overlap {
 }
 
 // during runs a sync in the slow process and does meanwhile between the
-// service answering its pull and the answer arriving.
-func (o *overlap) during(t *testing.T, meanwhile func()) {
+// service answering its pull and the answer arriving. It returns what the
+// slow sync reported.
+func (o *overlap) during(t *testing.T, meanwhile func()) *Result {
 	t.Helper()
-	o.hold <- struct{}{}
+	pull := o.gate("/v1/sync/pull", true)
+	var res *Result
 	done := make(chan error, 1)
 	go func() {
-		_, err := Run(context.Background(), o.slow)
+		var err error
+		res, err = Run(context.Background(), o.slow)
 		done <- err
 	}()
-	<-o.answered
+	<-pull.reached
 	func() {
-		defer close(o.release)
+		defer close(pull.release)
 		meanwhile()
 	}()
 	if err := <-done; err != nil {
 		t.Fatalf("the overtaken sync: %v", err)
 	}
+	return res
 }
 
 func setStatus(t *testing.T, a *app.Context, taskID, status string) {
@@ -149,13 +199,18 @@ func TestAnOvertakenPullDoesNotUndoTheNewerOne(t *testing.T) {
 	t.Run("updated record", func(t *testing.T) {
 		o := newOverlap(t)
 		id := sharedTask(t, o)
-		o.during(t, func() {
+		var newer *Result
+		res := o.during(t, func() {
 			setStatus(t, o.other, id, "done")
 			mustRun(t, o.other)
-			mustRun(t, o.quick)
+			newer = mustRun(t, o.quick)
 		})
 		if got := taskStatus(t, o.slow, id); got != "done" {
 			t.Errorf("right after the overlap, status = %q, want done", got)
+		}
+		if res.PulledRecords != 0 || res.ServerRevision != newer.ServerRevision {
+			t.Errorf("the overtaken sync reports %d records at revision %d; it applied none, and the checkout is at %d",
+				res.PulledRecords, res.ServerRevision, newer.ServerRevision)
 		}
 		mustRun(t, o.quick)
 		if got := taskStatus(t, o.slow, id); got != "done" {
@@ -381,4 +436,91 @@ func TestARepairTakesInAHistoryNumberedBelowItsOwn(t *testing.T) {
 	if got := scalar[string](t, a, `SELECT title FROM tasks WHERE id = ?`, id); got != title {
 		t.Errorf("title = %q, want %q from the repaired history", got, title)
 	}
+}
+
+// TestARepairOverlapsAPull: a repair rewinds the cursor to zero and pulls
+// everything. A pull another process asked for before that, from the old
+// cursor, says nothing about what lies below it, so letting it move the
+// cursor would skip records nobody here has seen.
+func TestARepairOverlapsAPull(t *testing.T) {
+	ctx := context.Background()
+	const theirs = 20
+	setup := func(t *testing.T) (*overlap, func() int) {
+		_, lost := startServer(t)
+		a := newClient(t, lost, "")
+		for range theirs + 10 {
+			if _, err := a.Store.CreateTask(ctx, "ours", ""); err != nil {
+				t.Fatal(err)
+			}
+		}
+		mustRun(t, a)
+		o := &overlap{}
+		o.start(t)
+		o.quick = repointRemote(t, a, o.url)
+		if res := mustRun(t, o.quick); res.HistoryReset == nil {
+			t.Fatal("precondition: no reset detected")
+		}
+		o.slow = secondProcess(t, o.quick)
+		o.other = newClient(t, o.url, o.quick.Config.RepositoryID)
+		for range theirs {
+			if _, err := o.other.Store.CreateTask(ctx, "theirs", ""); err != nil {
+				t.Fatal(err)
+			}
+		}
+		mustRun(t, o.other)
+		return o, func() int {
+			return scalar[int](t, o.quick, `SELECT COUNT(*) FROM tasks WHERE title = 'theirs'`)
+		}
+	}
+	// start runs f until it reaches the gate; the returned func lets it
+	// through and waits for it to finish.
+	start := func(t *testing.T, stop *gate, f func() error) (finish func()) {
+		done := make(chan error, 1)
+		go func() { done <- f() }()
+		<-stop.reached
+		return func() {
+			close(stop.release)
+			if err := <-done; err != nil {
+				t.Error(err)
+			}
+		}
+	}
+	pull := func(t *testing.T, a *app.Context) func() error {
+		client, err := Client(a)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return func() error { return Pull(ctx, a, client, &Result{}) }
+	}
+	repair := func(a *app.Context) func() error {
+		return func() error { _, err := Repair(ctx, a, true); return err }
+	}
+
+	t.Run("landing before the repair asks", func(t *testing.T) {
+		o, held := setup(t)
+		landPull := start(t, o.gate("/v1/sync/pull", true), pull(t, o.slow))
+		finishRepair := start(t, o.gate("/v1/repositories", false), repair(o.quick))
+		landPull()
+		finishRepair()
+		mustRun(t, o.quick)
+		if n := held(); n != theirs {
+			t.Errorf("this checkout holds %d of the colleague's %d records", n, theirs)
+		}
+	})
+
+	t.Run("landing before the repair hears", func(t *testing.T) {
+		o, held := setup(t)
+		landPull := start(t, o.gate("/v1/sync/pull", false), pull(t, o.slow))
+		finishRepair := start(t, o.gate("/v1/sync/pull", true), repair(o.quick))
+		if _, err := o.other.Store.CreateTask(ctx, "one more", ""); err != nil {
+			t.Fatal(err)
+		}
+		mustRun(t, o.other)
+		landPull()
+		finishRepair()
+		mustRun(t, o.quick)
+		if n := held(); n != theirs {
+			t.Errorf("this checkout holds %d of the colleague's %d records", n, theirs)
+		}
+	})
 }

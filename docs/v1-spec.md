@@ -1030,24 +1030,28 @@ The client applies pulled records inside one SQLite transaction.
 
 ### Overlapping pulls
 
-Several processes can sync one checkout at once, so a response can reach the
-database after a later one has been applied. **A response whose
-`server_revision` is below the cursor brings nothing**: its records and
-tombstones are dropped, in the transaction that would have applied them. It is
-an older snapshot of the service than the one already here, so it could only
-put back what that one replaced, and the cursor is past all of it, so no later
-pull would correct it.
+Several processes can sync one checkout at once, so the cursor can move while a
+response is on its way. A response covers the revisions above the cursor it was
+asked from, up to its own `server_revision`. **It is applied only if the cursor
+is still inside that span**, checked in the transaction that applies it.
+Otherwise its records and tombstones are dropped and the cursor stays where it
+is:
+
+- **The cursor is above it.** Another sync has applied a later snapshot of the
+  service. This one could only put back what that one replaced, and the cursor
+  is past all of it, so no later pull would correct it.
+- **The cursor is below it.** A repair (§9.3) has rewound it. This response
+  says nothing about the revisions in between, and moving the cursor to its end
+  would skip them for good.
 
 The comparison is with the cursor, not with the revision on each record. A
 record that was created and deleted between two pulls has no row to compare
-with, and a repair (§9.3) has to apply a history whose revisions start again
-below the ones on the rows. It rewinds the cursor first, which is what lets
-that history in.
+with, and a repair has to apply a history whose revisions start again below the
+ones on the rows.
 
-A response at or above the cursor applies as before, including over a change
-this checkout has made since and not yet pulled back. That one corrects
-itself: the change is in the queue, or above the cursor, and comes with the
-next sync.
+A response inside the span applies as before, including over a change this
+checkout has made since and not yet pulled back. That corrects itself: the
+change is in the queue, or above the cursor, and comes with the next sync.
 
 ### Referential integrity
 

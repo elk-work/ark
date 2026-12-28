@@ -50,7 +50,7 @@ func TestPullHoldsARecordWhoseReferentHasNotArrived(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	skips, err := s.ApplyPull(ctx, &api.PullResponse{
+	_, skips, err := s.ApplyPull(ctx, 0, &api.PullResponse{
 		Records: []api.Record{
 			{RecordType: string(records.TypeTask), RecordID: task.ID, Data: taskJSON, ServerRevision: 1},
 			{RecordType: string(records.TypeReview), RecordID: review.ID, Data: reviewJSON, ServerRevision: 2},
@@ -137,7 +137,7 @@ func TestPullAppliesAChainThatArrivesInReverseOrder(t *testing.T) {
 
 	// Deepest child first: the review needs the pull request, which needs the
 	// task, and all three are in this one response.
-	skips, err := s.ApplyPull(ctx, &api.PullResponse{
+	_, skips, err := s.ApplyPull(ctx, 0, &api.PullResponse{
 		Records: []api.Record{
 			{RecordType: string(records.TypeReview), RecordID: review.ID, Data: mustJSON(t, review), ServerRevision: 1},
 			{RecordType: string(records.TypePullRequest), RecordID: pr.ID, Data: mustJSON(t, pr), ServerRevision: 2},
@@ -184,7 +184,7 @@ func TestAHeldRecordLandsOnTheNextPullAfterItsReferentArrives(t *testing.T) {
 		State: "approve", CreatedAt: now, CreatedBy: s.Actor.ID, CreatedByType: "human"}
 
 	// The child alone: its pull request is still on another client's queue.
-	if _, err := s.ApplyPull(ctx, &api.PullResponse{
+	if _, _, err := s.ApplyPull(ctx, 0, &api.PullResponse{
 		Records:        []api.Record{{RecordType: string(records.TypeReview), RecordID: review.ID, Data: mustJSON(t, review), ServerRevision: 1}},
 		ServerRevision: 1,
 	}); err != nil {
@@ -198,7 +198,7 @@ func TestAHeldRecordLandsOnTheNextPullAfterItsReferentArrives(t *testing.T) {
 
 	// The parent, in a later pull that does not carry the child again — the
 	// service cannot, the cursor is past it.
-	if _, err := s.ApplyPull(ctx, &api.PullResponse{
+	if _, _, err := s.ApplyPull(ctx, 0, &api.PullResponse{
 		Records:        []api.Record{{RecordType: string(records.TypePullRequest), RecordID: pr.ID, Data: mustJSON(t, pr), ServerRevision: 2}},
 		ServerRevision: 2,
 	}); err != nil {
@@ -230,7 +230,7 @@ func TestAnUnknownTypeIsSkippedAndNotHeld(t *testing.T) {
 	ctx := context.Background()
 	seedSyncState(t, s)
 
-	skips, err := s.ApplyPull(ctx, &api.PullResponse{
+	_, skips, err := s.ApplyPull(ctx, 0, &api.PullResponse{
 		Records: []api.Record{{RecordType: "gap", RecordID: records.NewID(),
 			Data: json.RawMessage(`{"title":"a type this build does not know"}`), ServerRevision: 1}},
 		ServerRevision: 1,
@@ -259,14 +259,14 @@ func TestATombstoneForgetsAHeldRecord(t *testing.T) {
 
 	review := Review{ID: records.NewID(), RepositoryID: s.RepoID, PullRequestID: records.NewID(),
 		State: "approve", CreatedAt: records.Now(), CreatedBy: s.Actor.ID, CreatedByType: "human"}
-	if _, err := s.ApplyPull(ctx, &api.PullResponse{
+	if _, _, err := s.ApplyPull(ctx, 0, &api.PullResponse{
 		Records:        []api.Record{{RecordType: string(records.TypeReview), RecordID: review.ID, Data: mustJSON(t, review), ServerRevision: 1}},
 		ServerRevision: 1,
 	}); err != nil {
 		t.Fatalf("first pull: %v", err)
 	}
 
-	if _, err := s.ApplyPull(ctx, &api.PullResponse{
+	if _, _, err := s.ApplyPull(ctx, 0, &api.PullResponse{
 		Tombstones: []api.Tombstone{{RecordType: string(records.TypeReview), RecordID: review.ID,
 			DeletedAt: records.Now(), ServerRevision: 2}},
 		ServerRevision: 2,

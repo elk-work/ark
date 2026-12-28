@@ -497,17 +497,27 @@ type PullSkips map[string]int
 // the service will never send it again and a client that kept no copy would
 // trade a wedge for the quiet loss of a record both sides hold.
 //
-// A response older than the cursor brings nothing. It is a snapshot of the
-// service at resp.ServerRevision, and another sync in this checkout has
-// applied a later one since it was asked for, so all it can do is put back
-// what that one replaced, behind a cursor that will never ask for it again.
+// A response covers the revisions above `after`, the cursor it was asked
+// from, up to its own, and other processes can move the cursor while it is on
+// its way. It is applied only if the cursor is still inside that span, and
+// otherwise brings nothing:
+//
+//   - A cursor above it means another sync has applied a later snapshot. This
+//     one could only put back what that one replaced, behind a cursor that
+//     will never ask for it again.
+//   - A cursor below it means `ark repair push` has rewound it (§9.3). This
+//     response says nothing about what lies in between, and moving the cursor
+//     to its end would skip all of it.
+//
 // The comparison is with the cursor and not with each record's own revision,
 // because a record the later snapshot reported deleted may have no row here
-// to compare with, and because `ark repair push` has to be able to apply a
-// history whose revisions are lower than the ones on the rows (§9.3): it
-// rewinds the cursor, and the rows keep the numbers of the history that is
-// gone.
-func (s *Store) ApplyPull(ctx context.Context, resp *api.PullResponse) (PullSkips, error) {
+// to compare with, and because a repair has to be able to apply a history
+// whose revisions are lower than the ones on the rows.
+//
+// It returns the revision this checkout is at afterwards, which is the
+// response's own exactly when the response was applied.
+func (s *Store) ApplyPull(ctx context.Context, after int64, resp *api.PullResponse) (int64, PullSkips, error) {
+	var cursor int64
 	skips := PullSkips{}
 	err := db.InTx(ctx, s.DB, func(tx *sql.Tx) error {
 		// The closure reruns on retry; reset so counts cannot double.
@@ -520,14 +530,14 @@ func (s *Store) ApplyPull(ctx context.Context, resp *api.PullResponse) (PullSkip
 		if _, err := tx.Exec(`PRAGMA defer_foreign_keys = ON`); err != nil {
 			return records.DBErr("defer foreign keys", err)
 		}
-		var cursor int64
 		if err := tx.QueryRow(`SELECT COALESCE(MAX(last_revision), 0) FROM sync_state
 			WHERE repository_id = ?`, s.RepoID).Scan(&cursor); err != nil {
 			return records.DBErr("load sync cursor", err)
 		}
-		if resp.ServerRevision < cursor {
-			resp = &api.PullResponse{ServerRevision: resp.ServerRevision}
+		if cursor < after || resp.ServerRevision < cursor {
+			resp = &api.PullResponse{ServerRevision: cursor}
 		}
+		cursor = resp.ServerRevision
 		// Records held by earlier pulls ride along with this batch: the
 		// referent one of them waits for may be arriving in it, and no later
 		// response will carry the held record itself.
@@ -640,12 +650,12 @@ func (s *Store) ApplyPull(ctx context.Context, resp *api.PullResponse) (PullSkip
 		return nil
 	})
 	if err != nil {
-		return nil, err
+		return 0, nil, err
 	}
 	if len(skips) == 0 {
-		return nil, nil
+		return cursor, nil, nil
 	}
-	return skips, nil
+	return cursor, skips, nil
 }
 
 // DeferredRecord is one pulled record this client is holding rather than
